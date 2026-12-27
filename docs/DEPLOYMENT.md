@@ -111,9 +111,9 @@ npm run deploy:check -- http://localhost:8088
 npx -y @modelcontextprotocol/inspector@2.1.0 --cli http://localhost:8088/mcp --transport http --method tools/list
 ```
 
-Caddy starts only once the app container is healthy. Depending on the Docker version, the first passing `HEALTHCHECK` can take up to one interval (30 s), so allow up to about 30 s after the app's `listening` line before the proxy answers; until then port 8088 refuses connections. Caddy has its own health check too (`wget` to its loopback `:2020/healthz`). On Windows and macOS, Docker Desktop must be running (`docker version` shows a `Server:` section); the commands are the same in PowerShell.
+Caddy starts only once the app container is healthy; until then port 8088 refuses connections. On Docker Engine 29 the first health probe runs after about 5 s, so the proxy answered about 7 s after `up` (images already built) and both services showed `healthy` a few seconds later (`caddy` first shows `health: starting`). Older Docker versions can wait a full interval (30 s) before the first probe. Caddy has its own health check too (`wget` to its loopback `:2020/healthz`). On Windows and macOS, Docker Desktop must be running (`docker version` shows a `Server:` section); the commands are the same in PowerShell.
 
-For TLS from Caddy's internal CA instead, set `JOBSCOUT_SITE_ADDRESS=localhost` and use `https://localhost:8443` with `--insecure` on the scripts. The load test sends one oversized body first and expects `413`; that request consumes 1 rate-limit event. With the local limit of 20 and `--requests 40`, expect 19 successful MCP calls and 21 responses with `429` and `Retry-After`. Run it against a fresh proxy (the window is sliding) and never against a production host other people are using. For a repeat local trial, wait a full window or run `docker compose --env-file local.env restart caddy` from `deploy/`, then wait for proxy health before testing again. `deploy:check` spends three `/mcp` calls, so running it first inside the same minute makes the load test fail with three too few `200` responses.
+For TLS from Caddy's internal CA instead, set `JOBSCOUT_SITE_ADDRESS=localhost` and use `https://localhost:8443` with `--insecure` on the scripts. Add `--min-cert-days 0` to `deploy:check` there: Caddy's internal certificates last 12 hours, so the default 14-day minimum always fails. The load test sends one oversized body first and expects `413`; that request consumes 1 rate-limit event. With the local limit of 20 and `--requests 40`, expect 19 successful MCP calls and 21 responses with `429` and `Retry-After`. Run it against a fresh proxy (the window is sliding) and never against a production host other people are using. For a repeat local trial, wait a full window or run `docker compose --env-file local.env restart caddy` from `deploy/`, then wait for proxy health before testing again. `deploy:check` spends three `/mcp` calls, so running it first inside the same minute makes the load test fail with three too few `200` responses.
 
 Without Docker, the same Caddyfile runs against the Node server directly:
 
@@ -206,10 +206,11 @@ git checkout <new tag>
 cd deploy
 sed -i 's/^JOBSCOUT_IMAGE_TAG=.*/JOBSCOUT_IMAGE_TAG=<new tag>/' .env
 docker compose up -d --build
+# from any machine with Node 22 and a checkout
 npm run deploy:check -- https://jobscout.mcprack.dev
 ```
 
-Changing only limits or pages needs no rebuild: edit `deploy/.env` or `deploy/site/` and run `docker compose up -d caddy` (or `docker compose exec caddy caddy reload --config /etc/caddy/Caddyfile` for a Caddyfile-only change).
+Changing only limits or pages needs no rebuild: edit `deploy/.env` or `deploy/site/` and run `docker compose up -d caddy`. For a Caddyfile-only change, run `docker compose restart caddy`. Do not rely on `caddy reload` or `up -d caddy` for that: the Caddyfile is a single-file bind mount, so when `git checkout`, `sed -i` or an editor replaces the file, the running container keeps the old copy, and `caddy reload` still exits 0 with the old configuration. A restart mounts the new file. The upgrade above is not affected, because the new image tag recreates both containers.
 
 ### 5. Rollback
 
@@ -221,6 +222,7 @@ git checkout <previous tag>
 cd deploy
 sed -i 's/^JOBSCOUT_IMAGE_TAG=.*/JOBSCOUT_IMAGE_TAG=<previous tag>/' .env
 docker compose up -d          # reuses the existing image; add --build if it was pruned
+# from any machine with Node 22 and a checkout
 npm run deploy:check -- https://jobscout.mcprack.dev
 ```
 
@@ -264,7 +266,7 @@ Automated coverage is in `test/remote-http.test.ts` (health, routing, initialise
 | Gap | Needed |
 |---|---|
 | DNS and deployment | The `jobscout.mcprack.dev` A record exists and points at the shared VPS, where nginx still answers it from another site's server block (a sign-in redirect and a certificate for a different name, checked 2026-10-23). Needs the edge deployed there with a `JOBSCOUT_SHA` pin (see [Production on the shared VPS](#production-on-the-shared-vps)). Not done. |
-| Docker run of the recipe | The compose stack has not yet been brought up with Docker. `docker compose config` passes for `local.env` and `.env.example`, and the Caddyfile passes `deploy:check` (8 of 8) and `deploy:load` with a locally built Caddy against the Node server. |
+| Docker run of the recipe | Done locally on 2026-12-27 (Docker Engine 29.10.2, Compose 5.8.1, Linux): both images build, both services reach `healthy`, `deploy:load` and `deploy:check` (8 of 8) pass over plain HTTP, and the internal-CA variant passes too. Not covered: a run on the VPS, public DNS and Let's Encrypt issuance. |
 | Domain verification | Done in the OpenAI submission portal against the live domain. |
 | OAuth | A registered client and an authorisation server for existing-account sign-in. The anonymous service has no accounts. |
 | Policy text | `docs/discover/privacy.md` and `terms.md` are drafts with placeholders and are served as such. They need the operator's details, the log retention above and legal review. |
