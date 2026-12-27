@@ -24,8 +24,10 @@ import type { JWTPayload, JWTVerifyGetKey } from "jose";
  *   still probe the resource origin;
  * - verifies every MCP request's bearer token as a signed JWT access token (RFC 9068) against
  *   the issuer's JWKS: signature, `typ`, `iss`, `aud`, `exp`, `sub` and the required scopes.
+ *   `aud` must be this endpoint's own URL (RFC 8707), so a token the same issuer minted for
+ *   another service, such as mcp-host-gateway, is refused here.
  *
- * Only public material is involved (issuer URL, audience, public keys), so no secret is read.
+ * Only public material is involved (issuer URL, resource URL, public keys), so no secret is read.
  * See docs/discover/oauth.md for the design record.
  */
 
@@ -66,10 +68,8 @@ export interface OAuthConfig {
   mode: OAuthMode;
   /** Issuer identifier, exactly as the authorisation server's metadata states it. */
   issuer: string;
-  /** Public URL of this MCP endpoint, used as the RFC 9728 `resource`. */
+  /** Public URL of this MCP endpoint: the RFC 9728 `resource` and the only accepted `aud`. */
   resourceUrl: URL;
-  /** Expected `aud` claim. */
-  audience: string;
   /** Scopes every token must carry. */
   requiredScopes: string[];
   /** Accepted JWS algorithms. */
@@ -104,6 +104,19 @@ function requireSecureUrl(url: URL, name: string, allowInsecure: boolean): void 
 }
 
 /**
+ * The one spelling of this endpoint's URL. The metadata's `resource`, the client's request and
+ * the token's `aud` are compared as strings, so the trailing slash goes, as in the MCP
+ * specification's canonical server URI; URL() settles letter case and default ports.
+ */
+function canonicalResource(value: string, name: string): URL {
+  const url = parseUrl(value, name);
+  if (/[?#]/u.test(value)) throw new OAuthConfigError(`${name} must not contain a query or fragment`);
+  url.pathname = url.pathname.replace(/\/+$/u, "");
+  if (url.pathname === "/") throw new OAuthConfigError(`${name} must include the endpoint's path, such as /mcp`);
+  return url;
+}
+
+/**
  * Read OAuth settings from the environment. Returns undefined when OAuth is not configured
  * (JOBSCOUT_OAUTH_ISSUER unset). A partial configuration is an error, never a silent fallback
  * to an open endpoint.
@@ -120,9 +133,14 @@ export function oauthConfigFromEnv(environment: NodeJS.ProcessEnv = process.env)
   const allowInsecure = environment.JOBSCOUT_OAUTH_ALLOW_INSECURE?.trim().toLowerCase() === "true";
   const issuerUrl = parseUrl(issuer, "JOBSCOUT_OAUTH_ISSUER");
   requireSecureUrl(issuerUrl, "JOBSCOUT_OAUTH_ISSUER", allowInsecure);
-  const resourceUrl = parseUrl(resource, "JOBSCOUT_OAUTH_RESOURCE_URL");
+  const resourceUrl = canonicalResource(resource, "JOBSCOUT_OAUTH_RESOURCE_URL");
   requireSecureUrl(resourceUrl, "JOBSCOUT_OAUTH_RESOURCE_URL", allowInsecure);
-  if (resourceUrl.hash) throw new OAuthConfigError("JOBSCOUT_OAUTH_RESOURCE_URL must not contain a fragment");
+  // Kept only so that a deployment still set to another service's audience stops with a reason,
+  // rather than starting and refusing every token.
+  const audience = environment.JOBSCOUT_OAUTH_AUDIENCE?.trim();
+  if (audience && audience.replace(/\/+$/u, "") !== resourceUrl.href) {
+    throw new OAuthConfigError("JOBSCOUT_OAUTH_AUDIENCE must be unset or equal JOBSCOUT_OAUTH_RESOURCE_URL: this server accepts only tokens issued for itself");
+  }
   const jwks = environment.JOBSCOUT_OAUTH_JWKS_URL?.trim();
   const jwksUrl = jwks ? parseUrl(jwks, "JOBSCOUT_OAUTH_JWKS_URL") : undefined;
   if (jwksUrl) requireSecureUrl(jwksUrl, "JOBSCOUT_OAUTH_JWKS_URL", allowInsecure);
@@ -136,7 +154,6 @@ export function oauthConfigFromEnv(environment: NodeJS.ProcessEnv = process.env)
     mode,
     issuer,
     resourceUrl,
-    audience: environment.JOBSCOUT_OAUTH_AUDIENCE?.trim() || resourceUrl.href,
     requiredScopes: list(environment.JOBSCOUT_OAUTH_SCOPES, DEFAULT_SCOPES),
     algorithms,
     jwksUrl,
@@ -270,7 +287,7 @@ function withKeySourceErrors(keys: JWTVerifyGetKey): JWTVerifyGetKey {
 }
 
 /** JWT access-token verifier for the SDK's bearer-auth gate. */
-export function createJwtVerifier(options: { issuer: string; audience: string; algorithms: string[]; keys: JWTVerifyGetKey; resourceUrl?: URL }): OAuthTokenVerifier {
+export function createJwtVerifier(options: { issuer: string; resourceUrl: URL; algorithms: string[]; keys: JWTVerifyGetKey }): OAuthTokenVerifier {
   const keys = withKeySourceErrors(options.keys);
   return {
     async verifyAccessToken(token: string): Promise<AuthInfo> {
@@ -278,7 +295,7 @@ export function createJwtVerifier(options: { issuer: string; audience: string; a
       try {
         ({ payload } = await jwtVerify(token, keys, {
           issuer: options.issuer,
-          audience: options.audience,
+          audience: options.resourceUrl.href,
           algorithms: options.algorithms,
           typ: ACCESS_TOKEN_TYP,
           requiredClaims: ["exp", "sub"],
@@ -297,10 +314,10 @@ export function createJwtVerifier(options: { issuer: string; audience: string; a
         token,
         clientId,
         scopes: scopesOf(payload),
+        resource: options.resourceUrl,
         extra: { subject: payload.sub, ...(typeof payload.plan === "string" ? { plan: payload.plan } : {}) },
       };
       if (typeof payload.exp === "number") info.expiresAt = payload.exp;
-      if (options.resourceUrl) info.resource = options.resourceUrl;
       return info;
     },
   };
@@ -350,7 +367,7 @@ export function createOAuthGuard(config: OAuthConfig, metadata: OAuthMetadata, k
   const resourceMetadataUrl = getOAuthProtectedResourceMetadataUrl(config.resourceUrl);
   const suffixedPath = new URL(resourceMetadataUrl).pathname;
   const gate = requireBearerAuth({
-    verifier: createJwtVerifier({ issuer: config.issuer, audience: config.audience, algorithms: config.algorithms, keys, resourceUrl: config.resourceUrl }),
+    verifier: createJwtVerifier({ issuer: config.issuer, resourceUrl: config.resourceUrl, algorithms: config.algorithms, keys }),
     requiredScopes: config.requiredScopes,
     resourceMetadataUrl,
   });

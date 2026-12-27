@@ -27,7 +27,8 @@ services:
       JOBSCOUT_MAX_RESULTS: ${JOBSCOUT_MAX_RESULTS:-100}
       JOBSCOUT_FEED_CACHE_TTL_MS: ${JOBSCOUT_FEED_CACHE_TTL_MS:-300000}
       # OAuth resource server (docs/discover/oauth.md). Off while JOBSCOUT_OAUTH_ISSUER is empty.
-      # Public values only (issuer URL, audience); the issuer's keys are fetched from its JWKS.
+      # Public values only; the issuer's keys are fetched from its JWKS. AUDIENCE is passed on only
+      # so that a leftover value for another service stops startup; leave it empty.
       JOBSCOUT_OAUTH_ISSUER: ${JOBSCOUT_OAUTH_ISSUER:-}
       JOBSCOUT_OAUTH_RESOURCE_URL: ${JOBSCOUT_OAUTH_RESOURCE_URL:-}
       JOBSCOUT_OAUTH_AUDIENCE: ${JOBSCOUT_OAUTH_AUDIENCE:-}

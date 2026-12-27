@@ -12,13 +12,12 @@ import {
   validateAuthorizationServerMetadata,
 } from "../src/oauth.js";
 import { ProviderRegistry } from "../src/registry.js";
-import { newVerifier, pkceChallenge, startTestIssuer } from "./oauth-issuer.js";
+import { GATEWAY_AUDIENCE, newVerifier, pkceChallenge, RESOURCE, startTestIssuer } from "./oauth-issuer.js";
 
 import type { OAuthConfig, OAuthGuard } from "../src/oauth.js";
 import type { TestIssuer } from "./oauth-issuer.js";
 
 const registryFactory = (): ProviderRegistry => new ProviderRegistry([]);
-const RESOURCE = "http://localhost/mcp";
 const REDIRECT = "https://chatgpt.com/connector_platform_oauth_redirect";
 const mcpHeaders = { "content-type": "application/json", accept: "application/json, text/event-stream" };
 const toolsList = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
@@ -28,7 +27,6 @@ function configFor(issuer: TestIssuer, overrides: Partial<OAuthConfig> = {}): OA
     mode: "required",
     issuer: issuer.issuer,
     resourceUrl: new URL(RESOURCE),
-    audience: issuer.audience,
     requiredScopes: ["jobscout"],
     algorithms: ["ES256"],
     allowInsecure: true,
@@ -105,6 +103,25 @@ void test("a client discovers the issuer from a 401, signs in with PKCE S256 and
   });
 });
 
+void test("a gateway token is refused even when the configuration still names the gateway's audience", async () => {
+  const issuer = await startTestIssuer();
+  try {
+    const environment = { JOBSCOUT_OAUTH_ISSUER: issuer.issuer, JOBSCOUT_OAUTH_RESOURCE_URL: RESOURCE, JOBSCOUT_OAUTH_ALLOW_INSECURE: "true" };
+    // The setting the previous recipe asked for. It must stop the server, not widen what it accepts.
+    assert.throws(() => oauthConfigFromEnv({ ...environment, JOBSCOUT_OAUTH_AUDIENCE: GATEWAY_AUDIENCE }), /JOBSCOUT_OAUTH_AUDIENCE.*only tokens issued for itself/u);
+
+    const config = oauthConfigFromEnv(environment);
+    assert.ok(config);
+    const handle = createFetchHandler({ registryFactory, oauth: await initialiseOAuth(config) });
+    const refused = await callMcp(handle, await issuer.mint({ aud: GATEWAY_AUDIENCE }));
+    assert.equal(refused.status, 401);
+    assert.match(refused.headers.get("www-authenticate") ?? "", /invalid_token/u);
+    assert.equal((await callMcp(handle, await issuer.mint({ aud: RESOURCE }))).status, 200);
+  } finally {
+    await issuer.close();
+  }
+});
+
 void test("the issuer contract refuses authorisation without S256 and token exchange with a wrong or replayed verifier", async () => {
   const issuer = await startTestIssuer();
   try {
@@ -162,6 +179,9 @@ void test("token validation rejects expired, foreign, mistyped, mis-scoped and m
     const rejected: Array<[string, string, number]> = [
       ["expired", await issuer.mint({ exp: now - 60 }), 401],
       ["wrong audience", await issuer.mint({ aud: "someone-else" }), 401],
+      ["issued for the gateway", await issuer.mint({ aud: GATEWAY_AUDIENCE }), 401],
+      ["issued for the gateway's route on this host", await issuer.mint({ aud: `${RESOURCE}/jobscout` }), 401],
+      ["issued for this host but not this endpoint", await issuer.mint({ aud: "http://localhost" }), 401],
       ["wrong issuer", await issuer.mint({ iss: "https://evil.example.com" }), 401],
       ["not an access token", await issuer.mint({}, { typ: "JWT" }), 401],
       ["missing scope", await issuer.mint({ scope: "other" }), 403],
@@ -169,15 +189,15 @@ void test("token validation rejects expired, foreign, mistyped, mis-scoped and m
     ];
     // Signed by a key the issuer never published.
     const { privateKey } = await generateKeyPair("ES256");
-    rejected.push(["unpublished key", await new SignJWT({ scope: "jobscout" }).setProtectedHeader({ alg: "ES256", kid: "test-key-1", typ: "at+jwt" }).setIssuer(issuer.issuer).setAudience(issuer.audience).setSubject("usr").setExpirationTime(now + 600).sign(privateKey), 401]);
+    rejected.push(["unpublished key", await new SignJWT({ scope: "jobscout" }).setProtectedHeader({ alg: "ES256", kid: "test-key-1", typ: "at+jwt" }).setIssuer(issuer.issuer).setAudience(RESOURCE).setSubject("usr").setExpirationTime(now + 600).sign(privateKey), 401]);
     // Symmetric algorithm confusion: HS256 keyed with the public JWK.
     const { publicKey } = await generateKeyPair("ES256");
     const secret = new TextEncoder().encode(JSON.stringify(await exportJWK(publicKey)));
-    rejected.push(["HS256", await new SignJWT({ scope: "jobscout" }).setProtectedHeader({ alg: "HS256", typ: "at+jwt" }).setIssuer(issuer.issuer).setAudience(issuer.audience).setSubject("usr").setExpirationTime(now + 600).sign(secret), 401]);
+    rejected.push(["HS256", await new SignJWT({ scope: "jobscout" }).setProtectedHeader({ alg: "HS256", typ: "at+jwt" }).setIssuer(issuer.issuer).setAudience(RESOURCE).setSubject("usr").setExpirationTime(now + 600).sign(secret), 401]);
     // Tampered payload.
     const good = await issuer.mint();
     const [head, , signature] = good.split(".");
-    const forged = Buffer.from(JSON.stringify({ iss: issuer.issuer, aud: issuer.audience, sub: "admin", scope: "jobscout", plan: "pro", exp: now + 600 })).toString("base64url");
+    const forged = Buffer.from(JSON.stringify({ iss: issuer.issuer, aud: RESOURCE, sub: "admin", scope: "jobscout", plan: "pro", exp: now + 600 })).toString("base64url");
     rejected.push(["tampered", `${head}.${forged}.${signature}`, 401]);
 
     for (const [label, token, status] of rejected) {
@@ -302,11 +322,18 @@ void test("any OAuth setting without an issuer stops startup instead of leaving 
 
 void test("OAuth configuration comes from environment variable names only and rejects partial settings", () => {
   assert.equal(oauthConfigFromEnv({}), undefined);
-  const config = oauthConfigFromEnv({ JOBSCOUT_OAUTH_ISSUER: "https://auth.example.com", JOBSCOUT_OAUTH_RESOURCE_URL: "https://jobs.example.com/mcp", JOBSCOUT_OAUTH_AUDIENCE: "mcp-host-gateway" });
-  assert.equal(config?.audience, "mcp-host-gateway");
+  const config = oauthConfigFromEnv({ JOBSCOUT_OAUTH_ISSUER: "https://auth.example.com", JOBSCOUT_OAUTH_RESOURCE_URL: "https://jobs.example.com/mcp" });
+  assert.equal(config?.resourceUrl.href, "https://jobs.example.com/mcp");
   assert.deepEqual(config?.requiredScopes, ["jobscout"]);
   assert.deepEqual(config?.algorithms, ["ES256"]);
-  assert.equal(oauthConfigFromEnv({ JOBSCOUT_OAUTH_ISSUER: "https://auth.example.com", JOBSCOUT_OAUTH_RESOURCE_URL: "https://jobs.example.com/mcp" })?.audience, "https://jobs.example.com/mcp");
+  // One endpoint, one spelling: the metadata `resource`, the token `aud` and the issuer must agree.
+  const withResource = (resource: string, audience = ""): string | undefined =>
+    oauthConfigFromEnv({ JOBSCOUT_OAUTH_ISSUER: "https://auth.example.com", JOBSCOUT_OAUTH_RESOURCE_URL: resource, JOBSCOUT_OAUTH_AUDIENCE: audience })?.resourceUrl.href;
+  assert.equal(withResource("https://Jobs.example.com:443/mcp/"), "https://jobs.example.com/mcp");
+  assert.equal(withResource("https://jobs.example.com/mcp", "https://jobs.example.com/mcp/"), "https://jobs.example.com/mcp", "a redundant audience is accepted");
+  assert.throws(() => withResource("https://jobs.example.com/mcp", "https://other.example.com/mcp"), /only tokens issued for itself/u);
+  assert.throws(() => withResource("https://jobs.example.com/mcp?tenant=1"), /query or fragment/u);
+  assert.throws(() => withResource("https://jobs.example.com/"), /path/u);
   assert.throws(() => oauthConfigFromEnv({ JOBSCOUT_OAUTH_ISSUER: "https://auth.example.com" }), /RESOURCE_URL is required/u);
   assert.throws(() => oauthConfigFromEnv({ JOBSCOUT_OAUTH_RESOURCE_URL: "https://jobs.example.com/mcp" }), /ISSUER is required/u);
   assert.throws(() => oauthConfigFromEnv({ JOBSCOUT_OAUTH_ISSUER: "http://auth.example.com", JOBSCOUT_OAUTH_RESOURCE_URL: "https://jobs.example.com/mcp" }), /must use https/u);

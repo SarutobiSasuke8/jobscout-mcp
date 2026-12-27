@@ -23,7 +23,7 @@ const root = path.resolve(here, "..");
 const proDir = path.resolve(process.env.JOBSCOUT_PRO_DIR ?? path.join(root, "..", "jobscout-pro"));
 const skipExpiry = process.argv.includes("--skip-expiry");
 const ACCESS_TTL = 60;
-const AUDIENCE = "mcp-host-gateway";
+const GATEWAY_AUDIENCE = "mcp-host-gateway";
 const REDIRECT_URI = "http://127.0.0.1:33418/callback";
 
 for (const file of [path.join(proDir, "dist/src/main.js"), path.join(root, "dist/src/http-server.js")]) {
@@ -159,7 +159,7 @@ async function authorizeUrl(issuer, clientId, challenge, method, resource) {
     code_challenge_method: method,
     state: "e2e-state",
     scope: "jobscout offline_access",
-    resource,
+    ...(resource === undefined ? {} : { resource }),
   });
   return `${issuer}/oauth/authorize?${params}`;
 }
@@ -192,6 +192,31 @@ function exchange(issuer, clientId, code, verifier) {
   });
 }
 
+function refresh(issuer, clientId, refreshToken, resource) {
+  return fetch(`${issuer}/oauth/token`, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: refreshToken, client_id: clientId, ...(resource === undefined ? {} : { resource }) }),
+  });
+}
+
+const claimsOf = (token) => JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString());
+
+async function getTokens(browser, issuer, clientId, resource) {
+  const verifier = b64url(randomBytes(32));
+  const res = await exchange(issuer, clientId, await getCode(browser, issuer, clientId, verifier, resource), verifier);
+  expect(res.status === 200, `token exchange ${res.status}`);
+  return res.json();
+}
+
+/** Connect for `resource` and return the access token's audience with the server's answer to it. */
+async function tryTokenFor(browser, issuer, clientId, resource, mcpUrl) {
+  const { access_token: token } = await getTokens(browser, issuer, clientId, resource);
+  const answer = await rpc(mcpUrl, token, "tools/list");
+  await answer.arrayBuffer();
+  return { aud: claimsOf(token).aud, status: answer.status, challenge: answer.headers.get("www-authenticate") ?? "" };
+}
+
 try {
   const [proPort, mcpPort, audPort, scopePort] = await Promise.all([freePort(), freePort(), freePort(), freePort()]);
   const issuer = `http://127.0.0.1:${proPort}`;
@@ -202,7 +227,7 @@ try {
     PUBLIC_BASE_URL: issuer,
     DATABASE_PATH: path.join(work, "issuer.sqlite"),
     SIGNING_KEY_SECRET: randomBytes(32).toString("base64"),
-    TOKEN_AUDIENCE: AUDIENCE,
+    TOKEN_AUDIENCE: GATEWAY_AUDIENCE,
     // jobscout-mcp runs direct on its own ports, so its origins must be allowed as `resource`.
     EXTRA_RESOURCE_ORIGINS: [mcpPort, audPort, scopePort].map((p) => `http://127.0.0.1:${p}`).join(","),
     ACCESS_TOKEN_TTL_SECONDS: String(ACCESS_TTL),
@@ -212,20 +237,19 @@ try {
   });
   await waitFor(`${issuer}/.well-known/oauth-authorization-server`, pro);
 
-  // Three resource servers on the same issuer: the real one, one expecting another audience,
-  // and one that also requires a scope the issuer never grants.
+  // Three resource servers on the same issuer: the real one, a second one with
+  // its own URL, and one that also requires a scope the issuer never grants.
   const mcpEnv = (port, extra) => ({
     HOST: "127.0.0.1",
     PORT: String(port),
     JOBSCOUT_OAUTH_ISSUER: issuer,
     JOBSCOUT_OAUTH_RESOURCE_URL: `http://127.0.0.1:${port}/mcp`,
-    JOBSCOUT_OAUTH_AUDIENCE: AUDIENCE,
     JOBSCOUT_OAUTH_ALLOW_INSECURE: "true",
     JOBSCOUT_OAUTH_MODE: "required",
     ...extra,
   });
   const mcp = start("jobscout-mcp", "dist/src/http-server.js", root, mcpEnv(mcpPort));
-  const mcpAud = start("jobscout-mcp (other audience)", "dist/src/http-server.js", root, mcpEnv(audPort, { JOBSCOUT_OAUTH_AUDIENCE: "some-other-resource" }));
+  const mcpAud = start("jobscout-mcp (other resource)", "dist/src/http-server.js", root, mcpEnv(audPort));
   const mcpScope = start("jobscout-mcp (extra scope)", "dist/src/http-server.js", root, mcpEnv(scopePort, { JOBSCOUT_OAUTH_SCOPES: "jobscout,jobscout:admin" }));
   await Promise.all([
     waitFor(`http://127.0.0.1:${mcpPort}/health`, mcp),
@@ -311,7 +335,8 @@ try {
     tokens = JSON.parse(text);
     expect(tokens.token_type === "Bearer" && tokens.access_token, "no bearer token");
     const header = JSON.parse(Buffer.from(tokens.access_token.split(".")[0], "base64url").toString());
-    const claims = JSON.parse(Buffer.from(tokens.access_token.split(".")[1], "base64url").toString());
+    const claims = claimsOf(tokens.access_token);
+    expect(claims.aud === mcpUrl, `aud ${claims.aud}, expected this server's URL`);
     expect(header.typ === "at+jwt" && header.alg === "ES256", `header ${JSON.stringify(header)}`);
     return `aud=${claims.aud} scope=${claims.scope} ttl=${claims.exp - claims.iat}s`;
   });
@@ -361,7 +386,7 @@ try {
     expect(res.status === 400, `status ${res.status} ${body.error}`);
   });
 
-  await step("N5 token for another audience is refused (401)", async () => {
+  await step("N5 token for one server is refused by another (401)", async () => {
     const res = await rpc(`http://127.0.0.1:${audPort}/mcp`, tokens.access_token, "tools/list");
     await res.arrayBuffer();
     expect(res.status === 401, `status ${res.status}`);
@@ -369,10 +394,12 @@ try {
   });
 
   await step("N6 token missing a required scope is refused (403)", async () => {
-    const res = await rpc(`http://127.0.0.1:${scopePort}/mcp`, tokens.access_token, "tools/list");
-    await res.arrayBuffer();
-    expect(res.status === 403, `status ${res.status}`);
-    expect(/insufficient_scope/.test(res.headers.get("www-authenticate") ?? ""), "no insufficient_scope challenge");
+    // Issued for that server, so the scope is the only thing wrong with it.
+    const url = `http://127.0.0.1:${scopePort}/mcp`;
+    const got = await tryTokenFor(browser, issuer, client.client_id, url, url);
+    expect(got.aud === url, `aud ${got.aud}`);
+    expect(got.status === 403, `status ${got.status}`);
+    expect(/insufficient_scope/.test(got.challenge), "no insufficient_scope challenge");
   });
 
   await step("N7 tampered token is refused (401)", async () => {
@@ -382,6 +409,30 @@ try {
     const res = await rpc(mcpUrl, forged, "tools/list");
     await res.arrayBuffer();
     expect(res.status === 401, `status ${res.status}`);
+  });
+
+  for (const [name, resource] of [["N9 token issued for the gateway is refused (401)", `${issuer}/mcp/jobscout`], ["N10 token requested without a resource is refused (401)", undefined]]) {
+    await step(name, async () => {
+      const got = await tryTokenFor(browser, issuer, client.client_id, resource, mcpUrl);
+      expect(got.aud === GATEWAY_AUDIENCE, `aud ${got.aud}`);
+      expect(got.status === 401 && /invalid_token/.test(got.challenge), `status ${got.status}`);
+      return `aud=${got.aud}`;
+    });
+  }
+
+  await step("N11 refresh keeps the resource and cannot switch it to the gateway", async () => {
+    // A connection of its own: the replay in N1 rightly revoked the first one's refresh token.
+    const { refresh_token: refreshToken } = await getTokens(browser, issuer, client.client_id, prm.resource);
+    const switched = await refresh(issuer, client.client_id, refreshToken, `${issuer}/mcp/jobscout`);
+    const body = await switched.json();
+    expect(switched.status === 400 && body.error === "invalid_target", `switch: ${switched.status} ${body.error}`);
+    const kept = await refresh(issuer, client.client_id, refreshToken, prm.resource);
+    expect(kept.status === 200, `refresh ${kept.status}`);
+    const renewed = (await kept.json()).access_token;
+    expect(claimsOf(renewed).aud === mcpUrl, `aud ${claimsOf(renewed).aud}`);
+    const list = await rpc(mcpUrl, renewed, "tools/list");
+    await list.arrayBuffer();
+    expect(list.status === 200, `tools/list ${list.status}`);
   });
 
   if (skipExpiry) {

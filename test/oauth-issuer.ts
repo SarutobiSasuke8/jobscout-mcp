@@ -13,15 +13,21 @@ import type { AddressInfo } from "node:net";
  * It mirrors the contract of the operator's real issuer (the JobScout Pro account service): RFC
  * 8414 metadata, RFC 7591 public-client registration, authorisation code with PKCE S256 only,
  * ES256 `at+jwt` access tokens with `iss`, `aud`, `sub`, `exp`, `scope` and `plan`, and a JWKS.
+ * As there, `aud` is the RFC 8707 `resource` the client asked for, or the gateway's fixed
+ * audience when it asked for none.
  * Sign-in is replaced by a fixed test account, because the account system is not part of this
  * repository. It exists so the resource server can be tested end to end over real sockets.
  */
 
+/** What the issuer puts in `aud` for mcp-host-gateway, and for a client that names no resource. */
+export const GATEWAY_AUDIENCE = "mcp-host-gateway";
+/** The server under test. */
+export const RESOURCE = "http://localhost/mcp";
+
 export interface TestIssuer {
   issuer: string;
-  audience: string;
   metadata: Record<string, unknown>;
-  /** Sign an access token directly, with optional claim and header overrides. */
+  /** Sign an access token for RESOURCE directly, with optional claim and header overrides. */
   mint(claims?: JWTPayload, header?: { typ?: string; omitSubject?: boolean }): Promise<string>;
   close(): Promise<void>;
 }
@@ -34,16 +40,16 @@ interface Code {
   clientId: string;
   redirectUri: string;
   challenge: string;
+  resource: string | null;
   used: boolean;
 }
 
-export async function startTestIssuer(options: { audience?: string; metadataOverrides?: Record<string, unknown> } = {}): Promise<TestIssuer> {
+export async function startTestIssuer(options: { metadataOverrides?: Record<string, unknown> } = {}): Promise<TestIssuer> {
   const { privateKey, publicKey } = await generateKeyPair("ES256");
   const kid = "test-key-1";
   const publicJwk: JWK = { ...(await exportJWK(publicKey)), kid, alg: "ES256", use: "sig" };
   const clients = new Map<string, string[]>();
   const codes = new Map<string, Code>();
-  const audience = options.audience ?? "mcp-host-gateway";
 
   const server = createServer();
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -68,7 +74,7 @@ export async function startTestIssuer(options: { audience?: string; metadataOver
     const jwt = new SignJWT({ scope: "jobscout", plan: "free", client_id: "cli_test", ...claims })
       .setProtectedHeader({ alg: "ES256", kid, typ: header.typ ?? "at+jwt" })
       .setIssuer(typeof claims.iss === "string" ? claims.iss : issuer)
-      .setAudience(claims.aud ?? audience);
+      .setAudience(claims.aud ?? RESOURCE);
     if (!header.omitSubject) jwt.setSubject(typeof claims.sub === "string" ? claims.sub : "usr_test");
     return jwt
       .setIssuedAt(now)
@@ -114,7 +120,7 @@ export async function startTestIssuer(options: { audience?: string; metadataOver
         else {
           // The real issuer signs the person in here (magic link). The test account is already signed in.
           const code = b64url(randomBytes(16));
-          codes.set(code, { clientId: params.get("client_id") ?? "", redirectUri, challenge, used: false });
+          codes.set(code, { clientId: params.get("client_id") ?? "", redirectUri, challenge, resource: params.get("resource"), used: false });
           back.searchParams.set("code", code);
         }
         res.writeHead(302, { location: back.href });
@@ -129,7 +135,7 @@ export async function startTestIssuer(options: { audience?: string; metadataOver
         entry.used = true;
         if (entry.clientId !== form.get("client_id") || entry.redirectUri !== form.get("redirect_uri")) return send(res, 400, { error: "invalid_grant" });
         if (pkceChallenge(form.get("code_verifier") ?? "") !== entry.challenge) return send(res, 400, { error: "invalid_grant", error_description: "PKCE verification failed" });
-        const access = await mint({ client_id: entry.clientId });
+        const access = await mint({ client_id: entry.clientId, aud: entry.resource ?? GATEWAY_AUDIENCE });
         return send(res, 200, { access_token: access, token_type: "Bearer", expires_in: 600, scope: "jobscout" }, { "cache-control": "no-store" });
       }
 
@@ -139,7 +145,6 @@ export async function startTestIssuer(options: { audience?: string; metadataOver
 
   return {
     issuer,
-    audience,
     metadata,
     mint,
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),

@@ -133,7 +133,7 @@ handle_path /gateway/* {
 }
 ```
 
-with the gateway's upstream set to `http://jobscout:8080/mcp` and its `tools_allow` list using the real tool names from `tools/list` (`jobscout_search_jobs`, `jobscout_list_sources` and so on). The gateway then does per-identity limits and entitlement, and Caddy keeps TLS and the per-IP backstop. The port and config shape come from the gateway's own README; check them there before wiring it in. Not part of this recipe and not tested here.
+with the gateway's upstream set to `http://jobscout:8080/mcp` and its `tools_allow` list using the real tool names from `tools/list` (`jobscout_search_jobs`, `jobscout_list_sources` and so on). Tokens for the gateway and for `/mcp` are not interchangeable; the gateway's public path must be listed in the issuer's `GATEWAY_RESOURCE_PATHS` (here `/gateway/mcp/jobscout`). The gateway then does per-identity limits and entitlement, and Caddy keeps TLS and the per-IP backstop. The port and config shape come from the gateway's own README; check them there before wiring it in. Not part of this recipe and not tested here.
 
 ## Operator runbook
 
