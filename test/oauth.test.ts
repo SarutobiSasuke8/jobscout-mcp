@@ -248,6 +248,19 @@ void test("startup fails closed when the issuer is unreachable, non-compliant or
   } finally {
     await plain.close();
   }
+  // A redirect could lead off https, and the runtime JWKS client refuses redirects, so startup does too.
+  const redirected = await startTestIssuer();
+  try {
+    for (const [suffix, pattern] of [["/oauth-authorization-server", /returned HTTP 302/u], ["jwks.json", /JWKS fetch failed .*HTTP 302/u]] as const) {
+      const redirectingFetch: typeof fetch = async (input, init) => {
+        if (!String(input).endsWith(suffix)) return fetch(input, init);
+        return init?.redirect === "manual" ? new Response(null, { status: 302, headers: { location: String(input) } }) : fetch(input, init);
+      };
+      await assert.rejects(initialiseOAuth(configFor(redirected), redirectingFetch), pattern, suffix);
+    }
+  } finally {
+    await redirected.close();
+  }
   const noKeys = await startTestIssuer({ metadataOverrides: {} });
   try {
     const fakeFetch: typeof fetch = async (input, init) => (String(input).endsWith("jwks.json") ? new Response(JSON.stringify({ keys: [] })) : fetch(input, init));
@@ -256,6 +269,35 @@ void test("startup fails closed when the issuer is unreachable, non-compliant or
     await noKeys.close();
   }
   await assert.rejects(initialiseOAuth({ ...configFor(noKeys), issuer: "http://127.0.0.1:9" }), /metadata fetch failed/u);
+});
+
+void test("an unreachable JWKS refuses the call as a server error, not as a bad token", async () => {
+  const issuer = await startTestIssuer();
+  const guard = await initialiseOAuth(configFor(issuer));
+  const token = await issuer.mint();
+  await issuer.close();
+  const response = await callMcp(createFetchHandler({ registryFactory, oauth: guard }), token);
+  // 401 invalid_token would make clients discard a good token and send the user to sign in again.
+  assert.equal(response.status, 500);
+  assert.equal(response.headers.get("www-authenticate"), null);
+  assert.equal((await response.json() as { error: string }).error, "server_error");
+});
+
+void test("any OAuth setting without an issuer stops startup instead of leaving the endpoint open", () => {
+  const settings = {
+    JOBSCOUT_OAUTH_RESOURCE_URL: "https://jobs.example.com/mcp",
+    JOBSCOUT_OAUTH_AUDIENCE: "mcp-host-gateway",
+    JOBSCOUT_OAUTH_MODE: "required",
+    JOBSCOUT_OAUTH_SCOPES: "jobscout",
+    JOBSCOUT_OAUTH_ALGORITHMS: "ES256",
+    JOBSCOUT_OAUTH_JWKS_URL: "https://auth.example.com/.well-known/jwks.json",
+    JOBSCOUT_OAUTH_ALLOW_INSECURE: "true",
+  };
+  for (const [name, value] of Object.entries(settings)) {
+    assert.throws(() => oauthConfigFromEnv({ [name]: value }), /ISSUER is required/u, name);
+  }
+  // Compose passes every name through, empty when unset. That is still "OAuth off".
+  assert.equal(oauthConfigFromEnv(Object.fromEntries(["JOBSCOUT_OAUTH_ISSUER", ...Object.keys(settings)].map((name) => [name, ""]))), undefined);
 });
 
 void test("OAuth configuration comes from environment variable names only and rejects partial settings", () => {

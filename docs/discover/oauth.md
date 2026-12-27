@@ -10,10 +10,10 @@ What this repository adds, in `src/oauth.ts`:
 
 | Piece | Behaviour |
 |---|---|
-| Issuer check at startup | Fetches the issuer's RFC 8414 metadata and refuses to start unless it offers authorisation code with PKCE `S256` only: `plain` absent, no implicit or password grant, `grant_types_supported` stated, a JWKS, a registration route (RFC 7591 dynamic registration or a client ID metadata document) and https endpoints. It also refuses to start if the JWKS publishes no keys. |
+| Issuer check at startup | Fetches the issuer's RFC 8414 metadata and refuses to start unless it offers authorisation code with PKCE `S256` only: `plain` absent, no implicit or password grant, `grant_types_supported` stated, a JWKS, a registration route (RFC 7591 dynamic registration or a client ID metadata document) and https endpoints. It also refuses to start if the JWKS publishes no keys, or if either document redirects. |
 | `/.well-known/oauth-protected-resource` | RFC 9728 metadata: `resource` (the public `/mcp` URL), `authorization_servers` (the issuer), `scopes_supported`, `bearer_methods_supported`. Served at both the path-suffixed location (`/.well-known/oauth-protected-resource/mcp`) and the bare one. |
 | `/.well-known/oauth-authorization-server` | The issuer's metadata, verbatim, for clients that still look for it on the resource origin. |
-| Token validation on `/mcp` | Each bearer token is verified as an RFC 9068 JWT access token against the issuer's JWKS: signature (asymmetric algorithms only, `ES256` by default), `typ: at+jwt`, `iss`, `aud`, `exp`, `sub` and the required scope (`jobscout`). Failure answers `401` (or `403` for a missing scope) with a `WWW-Authenticate: Bearer` challenge carrying `resource_metadata`. |
+| Token validation on `/mcp` | Each bearer token is verified as an RFC 9068 JWT access token against the issuer's JWKS: signature (asymmetric algorithms only, `ES256` by default), `typ: at+jwt`, `iss`, `aud`, `exp`, `sub` and the required scope (`jobscout`). Failure answers `401` (or `403` for a missing scope) with a `WWW-Authenticate: Bearer` challenge carrying `resource_metadata`. If the issuer's keys cannot be loaded, the call is refused with `500 server_error`, so clients keep a token that may be good. |
 | Tool security schemes | Every tool's `_meta.securitySchemes` declares `oauth2` with the scope, plus `noauth` in optional mode, as the OpenAI Apps SDK asks. |
 | Modes | `required`: every call needs a token. `optional`: calls without an `Authorization` header are served anonymously, and a call that presents a token must present a valid one. Discover should use `optional`, because the free tier needs no account ([monetisation](../MONETISATION.md)). |
 
@@ -48,7 +48,7 @@ Environment variable names only. None is a secret. See `.env.example` and `deplo
 | `JOBSCOUT_OAUTH_JWKS_URL` | the metadata's `jwks_uri` | Override for the key set |
 | `JOBSCOUT_OAUTH_ALLOW_INSECURE` | `false` | Allows http on loopback only, for local tests |
 
-OAuth and `JOBSCOUT_HTTP_BEARER_TOKEN` cannot be set together; the server refuses to start. A partial OAuth configuration, an unreachable issuer, or an issuer that fails the checks above also stops startup, so `/mcp` is never left open by mistake.
+OAuth and `JOBSCOUT_HTTP_BEARER_TOKEN` cannot be set together; the server refuses to start. A partial OAuth configuration (any of these settings without the issuer), an unreachable issuer, or an issuer that fails the checks above also stops startup, so `/mcp` is never left open by mistake.
 
 ## Tests
 

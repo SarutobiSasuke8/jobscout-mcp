@@ -37,6 +37,16 @@ export const DEFAULT_ALGORITHMS = ["ES256"];
 export const ACCESS_TOKEN_TYP = "at+jwt";
 const CLOCK_TOLERANCE_SECONDS = 5;
 const DISCOVERY_TIMEOUT_MS = 5_000;
+/** Settings that mean nothing without an issuer. Any of them alone is a mistake, not "OAuth off". */
+const DEPENDENT_SETTINGS = [
+  "JOBSCOUT_OAUTH_RESOURCE_URL",
+  "JOBSCOUT_OAUTH_AUDIENCE",
+  "JOBSCOUT_OAUTH_MODE",
+  "JOBSCOUT_OAUTH_SCOPES",
+  "JOBSCOUT_OAUTH_ALGORITHMS",
+  "JOBSCOUT_OAUTH_JWKS_URL",
+  "JOBSCOUT_OAUTH_ALLOW_INSECURE",
+];
 
 export class OAuthConfigError extends Error {
   constructor(message: string) {
@@ -102,9 +112,8 @@ export function oauthConfigFromEnv(environment: NodeJS.ProcessEnv = process.env)
   const issuer = environment.JOBSCOUT_OAUTH_ISSUER?.trim();
   const resource = environment.JOBSCOUT_OAUTH_RESOURCE_URL?.trim();
   if (!issuer) {
-    if (resource || environment.JOBSCOUT_OAUTH_AUDIENCE?.trim()) {
-      throw new OAuthConfigError("JOBSCOUT_OAUTH_ISSUER is required when any other JOBSCOUT_OAUTH_* setting is present");
-    }
+    const stray = DEPENDENT_SETTINGS.find((name) => environment[name]?.trim());
+    if (stray) throw new OAuthConfigError(`JOBSCOUT_OAUTH_ISSUER is required when ${stray} is set`);
     return undefined;
   }
   if (!resource) throw new OAuthConfigError("JOBSCOUT_OAUTH_RESOURCE_URL is required when JOBSCOUT_OAUTH_ISSUER is set");
@@ -205,6 +214,14 @@ export function validateAuthorizationServerMetadata(metadata: unknown, config: P
   return meta as unknown as OAuthMetadata;
 }
 
+/**
+ * GET an issuer document at startup. Redirects are not followed: one could lead off https, and
+ * the runtime JWKS client refuses them too, so a redirecting issuer fails here, not per request.
+ */
+function fetchIssuerDocument(url: URL, fetchImpl: typeof fetch): Promise<Response> {
+  return fetchImpl(url, { headers: { accept: "application/json" }, redirect: "manual", signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS) });
+}
+
 /** Fetch and validate the issuer's metadata. Fails closed on any network, status or content problem. */
 export async function discoverAuthorizationServer(
   config: Pick<OAuthConfig, "issuer" | "jwksUrl" | "allowInsecure">,
@@ -213,7 +230,7 @@ export async function discoverAuthorizationServer(
   const url = authorizationServerMetadataUrl(config.issuer);
   let response: Response;
   try {
-    response = await fetchImpl(url, { headers: { accept: "application/json" }, signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS) });
+    response = await fetchIssuerDocument(url, fetchImpl);
   } catch (error) {
     throw new OAuthConfigError(`authorisation server metadata fetch failed for ${url.href}: ${error instanceof Error ? error.message : "unknown error"}`);
   }
@@ -232,13 +249,34 @@ function invalidToken(message: string): OAuthError {
   return new OAuthError(OAuthErrorCode.InvalidToken, message);
 }
 
+/**
+ * Tell "the issuer's keys could not be loaded" apart from "no published key fits this token".
+ * Both refuse the call, but only the second is the token's fault: answering the first with
+ * invalid_token would make clients discard good tokens during an issuer outage.
+ */
+function withKeySourceErrors(keys: JWTVerifyGetKey): JWTVerifyGetKey {
+  return async (header, token) => {
+    try {
+      return await keys(header, token);
+    } catch (error) {
+      if (
+        error instanceof joseErrors.JWKSNoMatchingKey ||
+        error instanceof joseErrors.JWKSMultipleMatchingKeys ||
+        error instanceof joseErrors.JOSENotSupported
+      ) throw error;
+      throw new OAuthError(OAuthErrorCode.ServerError, "signing keys are unavailable");
+    }
+  };
+}
+
 /** JWT access-token verifier for the SDK's bearer-auth gate. */
 export function createJwtVerifier(options: { issuer: string; audience: string; algorithms: string[]; keys: JWTVerifyGetKey; resourceUrl?: URL }): OAuthTokenVerifier {
+  const keys = withKeySourceErrors(options.keys);
   return {
     async verifyAccessToken(token: string): Promise<AuthInfo> {
       let payload: JWTPayload;
       try {
-        ({ payload } = await jwtVerify(token, options.keys, {
+        ({ payload } = await jwtVerify(token, keys, {
           issuer: options.issuer,
           audience: options.audience,
           algorithms: options.algorithms,
@@ -247,6 +285,7 @@ export function createJwtVerifier(options: { issuer: string; audience: string; a
           clockTolerance: CLOCK_TOLERANCE_SECONDS,
         }));
       } catch (error) {
+        if (error instanceof OAuthError) throw error;
         if (error instanceof joseErrors.JWTExpired) throw invalidToken("token expired");
         if (error instanceof joseErrors.JWTClaimValidationFailed) throw invalidToken(`token claim invalid (${error.claim})`);
         if (error instanceof joseErrors.JWSSignatureVerificationFailed) throw invalidToken("token signature invalid");
@@ -339,7 +378,7 @@ export async function initialiseOAuth(config: OAuthConfig, fetchImpl: typeof fet
   const jwksUrl = config.jwksUrl ?? new URL(String(metadata.jwks_uri));
   let keys: unknown;
   try {
-    const response = await fetchImpl(jwksUrl, { headers: { accept: "application/json" }, signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS) });
+    const response = await fetchIssuerDocument(jwksUrl, fetchImpl);
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     keys = ((await response.json()) as { keys?: unknown }).keys;
   } catch (error) {
