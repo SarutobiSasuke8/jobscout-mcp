@@ -103,3 +103,21 @@ void test("the Node listener serves health and MCP over a real socket", async ()
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+void test("MCP Apps metadata and resource are opt-in behind existing bearer gate", async () => {
+  const request = (method: string, params: Record<string, unknown> = {}, authenticated = true) => new Request("http://localhost/mcp", {
+    method:"POST", headers:{...mcpHeaders,...(authenticated ? {authorization:"Bearer fixture-token"}:{})}, body:rpc(method,params),
+  });
+  const off = createFetchHandler({registryFactory,bearerToken:"fixture-token"});
+  const on = createFetchHandler({registryFactory,bearerToken:"fixture-token",enableSearchUi:true});
+  const absent = await (await off(request("tools/list"))).json() as {result:{tools:Array<{name:string;_meta?:{ui?:unknown}}>}};
+  assert.equal(absent.result.tools.find(t=>t.name==="jobscout_search_jobs")?._meta?.ui,undefined);
+  const list = await (await on(request("tools/list"))).json() as {result:{tools:Array<{name:string;_meta?:{ui?:{resourceUri?:string}}}>}};
+  for (const name of ["jobscout_search_jobs","jobscout_search_employers"]) {
+    assert.equal(list.result.tools.find(t=>t.name===name)?._meta?.ui?.resourceUri,"ui://jobscout/search.html");
+  }
+  assert.equal((await on(request("resources/read",{uri:"ui://jobscout/search.html"},false))).status,401);
+  const resource = await (await on(request("resources/read",{uri:"ui://jobscout/search.html"}))).json() as {result:{contents:Array<{mimeType:string;text:string}>}};
+  assert.equal(resource.result.contents[0]?.mimeType,"text/html;profile=mcp-app");
+  assert.match(resource.result.contents[0]?.text ?? "",/ui\/notifications\/tool-result/u);
+});

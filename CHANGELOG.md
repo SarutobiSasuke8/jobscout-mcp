@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.3.1
+
+- Optional MCP Apps search review for enabled job sources and employer ATS results. Browser sandbox uses existing structured data; provenance, filters and local selection; no storage or additional permissions. Off by default; local SDK and sandboxed Chromium proof, not hosted directory certification.
+
 ## 0.3.0 - 2026-10-19
 
 ### Added

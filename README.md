@@ -36,6 +36,10 @@ Employer ATS sources have their own tool, so a deployment that allows or denies 
 
 Two MCP prompts guide first-run use without the server storing anything: `jobscout_setup` walks through enabling providers and what each one contacts; `jobscout_find_jobs` gathers role, location and remote preference per search. A search run with zero enabled providers returns `setup_required: true` with guidance instead of a misleading empty result, and results report `providers_disabled`, `records_rejected` (with a `records_rejected_by_provider` breakdown), `undated_records`, `location_unfiltered` and `warnings` so thin results are always explained. `require_dated` and `include_descriptions` let a caller trade recall for certainty, or drop the untrusted description text it does not need.
 
+## Experimental interactive search review
+
+Set JOBSCOUT_ENABLE_MCP_APPS=true in your MCP server environment to expose an optional MCP Apps search-results view. In an Apps-capable host, review job cards, filter by title/company/location or remote status, and select jobs locally while seeing source provenance, unknown dates and provider disclosures. The view requests no additional tools, network access, storage or permissions. The ordinary structured and text results remain unchanged; provider opt-in and separate employer-search gates still apply. The adapter has been tested with the MCP SDK and sandboxed Chromium host harness, not certified for any named production chat client. See [review and validation notes](docs/MCP-APP-FIXTURE.md).
+
 ## Quick start
 
 Node.js 22.13 or newer is required.
