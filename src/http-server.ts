@@ -8,7 +8,7 @@ const port = Number(process.env.PORT ?? 8080);
 const host = process.env.HOST ?? "127.0.0.1";
 const bearerToken = process.env.JOBSCOUT_HTTP_BEARER_TOKEN?.trim() || undefined;
 
-const server = createServer(createNodeListener({ bearerToken }));
+const server = createServer(createNodeListener({ bearerToken, enableSearchUi: process.env.JOBSCOUT_ENABLE_MCP_APPS === "true" }));
 server.requestTimeout = 60_000;
 server.headersTimeout = 15_000;
 

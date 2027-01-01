@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { searchResultSchema } from "../dist/src/types.js";
 
-const uri="ui://jobscout/fixture-search.html";
+const uri="ui://jobscout/search.html";
 const client=new Client({name:"jobscout-fixture-harness",version:"0.1.0"});
 try {
   await client.connect(new StdioClientTransport({command:process.execPath,args:[fileURLToPath(new URL("../dist/test/mcp-app-fixture-server.js",import.meta.url))]}));
@@ -55,6 +55,10 @@ try {
       await frame.getByText("1 selected locally").waitFor();
       await frame.getByRole("button",{name:"Selected",exact:true}).press("Enter");
       await frame.getByText("0 selected locally").waitFor();
+      await page.setViewportSize({width:1280,height:900});
+      await frame.getByLabel("Filter").fill("");
+      await frame.getByText("2 of 3 jobs").waitFor();
+      assert.equal(await frame.locator("article").count(),2);
       assert.equal(network,0);
       console.log("Sandbox iframe handshake, 375px mouse and keyboard selection, filter, injection and zero network passed.");
     }finally{await browser.close();}

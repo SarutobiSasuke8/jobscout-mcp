@@ -32,6 +32,7 @@ Design choices:
 | `PORT` | `8080` | Listen port |
 | `HOST` | `127.0.0.1` | Listen address |
 | `JOBSCOUT_HTTP_BEARER_TOKEN` | unset | If set, `/mcp` needs `Authorization: Bearer <token>`. For a private deployment only, never for the anonymous public service. Supply it from the host's secret store, never from the repository. |
+| `JOBSCOUT_ENABLE_MCP_APPS` | `false` | Optional experimental search-results MCP Apps resource, no new tool permissions. |
 | `JOBSCOUT_ENABLE_*` and provider URLs | see `.env.example` | Choose which sources are active |
 
 ## Hosting recipe (single VPS)

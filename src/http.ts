@@ -33,6 +33,7 @@ export interface HttpHandlerOptions {
   registryFactory?: () => ProviderRegistry;
   /** When set, MCP requests must carry `Authorization: Bearer <token>`. /health stays open. */
   bearerToken?: string | undefined;
+  enableSearchUi?: boolean;
 }
 
 /** Environment for hosted mode. JobSpy scrapes from the host's own address, so it is never enabled remotely. */
@@ -75,7 +76,7 @@ export function createFetchHandler(options: HttpHandlerOptions = {}): (request: 
     // Stateless mode has no server-initiated stream and no session to delete.
     if (request.method !== "POST") return json(405, { error: "method_not_allowed" }, { allow: "POST" });
 
-    const server = createJobScoutServer(registryFactory());
+    const server = createJobScoutServer(registryFactory(), {enableSearchUi: options.enableSearchUi === true});
     const transport = new WebStandardStreamableHTTPServerTransport({ enableJsonResponse: true, maxRequestBodySize: MAX_BODY_BYTES });
     try {
       await server.connect(transport);
